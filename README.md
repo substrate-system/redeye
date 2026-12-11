@@ -29,6 +29,13 @@ so they can't drift as long as you install the skills with this package.
   * [Requirements](#requirements)
   * [Install Dependency Skills](#install-dependency-skills)
 - [Skills](#skills)
+  * [codebase-design](#codebase-design)
+  * [domain-modeling](#domain-modeling)
+  * [grill](#grill)
+  * [improve-codebase-architecture](#improve-codebase-architecture)
+  * [tdd](#tdd)
+  * [to-spec](#to-spec)
+  * [to-tickets](#to-tickets)
 - [Example Workflow](#example-workflow)
   * [Create Issues](#create-issues)
 - [Adversarial Review](#adversarial-review)
@@ -61,7 +68,6 @@ so they can't drift as long as you install the skills with this package.
       - [Ornith-1.5-35B-A3B-Turbo](#ornith-15-35b-a3b-turbo)
 - [`.redeye.json`](#redeyejson)
 - [Command Line Arguments](#command-line-arguments)
-  * [Notes](#notes)
   * [`--spec ` option](#--spec--option)
   * [`graph` command](#graph-command)
   * [`--prefer-subagent` option](#--prefer-subagent-option)
@@ -165,37 +171,81 @@ List the skills in this repo:
 npx skills add nichoth/redeye --list
 ```
 
-Install all of them in the current project:
+Install all skills in the current project:
 
 ```sh
 npx skills add nichoth/redeye
 ```
 
-Install them in your home directory instead:
-
-```sh
-npx skills add nichoth/redeye -g
-```
-
-Install only some skills:
-
-```sh
-npx skills add nichoth/redeye --skill to-tickets grill
-```
-
-Install all of them for every agent, with no prompts:
-
-```sh
-npx skills add nichoth/redeye --all
-```
-
+>
 > [!NOTE]
 > `redeye` reads tickets from `.scratch/<feature>/issues/`, and the
 > `to-tickets` skill writes them there only when the repo has the issue
 > tracker config from `npx redeye init` (`docs/agents/*` and the
-> `AGENTS.md` section). `npx skills add` installs the skills alone, so run
-> `npx redeye init` once per repo too, or write that config by hand.
+> `AGENTS.md` section).
+>
 
+### codebase-design
+
+Shared vocabulary for designing deep modules.
+
+```sh
+npx skills add nichoth/redeye --skill codebase-design
+```
+
+### domain-modeling
+
+Build and sharpen a project's domain model, CONTEXT.md and ADRs.
+
+```sh
+npx skills add nichoth/redeye --skill domain-modeling
+```
+
+### grill
+
+A relentless interview to sharpen a plan or design, which also creates
+ADRs and glossary entries as you go.
+
+```sh
+npx skills add nichoth/redeye --skill grill
+```
+
+### improve-codebase-architecture
+
+Scan a codebase for deepening opportunities, present them as a visual HTML
+report, then grill through whichever one you pick.
+
+```sh
+npx skills add nichoth/redeye --skill improve-codebase-architecture
+```
+
+### tdd
+
+Test-driven development, red-green-refactor, for features and bug fixes.
+
+```sh
+npx skills add nichoth/redeye --skill tdd
+```
+
+### to-spec
+
+Turn the current conversation into a spec and publish it to the project
+issue tracker.
+
+```sh
+npx skills add nichoth/redeye --skill to-spec
+```
+
+### to-tickets
+
+Break a plan, spec, or the current conversation into tracer-bullet tickets
+with their blocking edges.
+
+```sh
+npx skills add nichoth/redeye --skill to-tickets
+```
+
+---
 
 ## Example Workflow
 
@@ -851,113 +901,6 @@ Flags:
 | `--retry-delay <n>` | no | `30` | Seconds to wait before the first retry; doubles each further retry (30s, 60s, 120s, ...). `0` disables the wait |
 | `--concurrency <n>` | no | `5` | Max agents running at once within a wave. A wave with more ready tickets than this runs them through a pool: as one agent exits, the next ticket starts. The wave still finishes fully before its branches are merged |
 | `-- <args>` | no | -- | Everything after `--` goes to the implement agent's harness as written. See [Extra harness arguments](#extra-harness-arguments---) |
-
-
-### Notes
-
-* When `--spec <name>` is omitted, the CLI looks for
-  `.scratch/<feature>/issues/` directories. If multiple features exist,
-  **it prompts you to pick one or more** with an interactive
-  selector.
-* Tickets are selected by `**Status:** ready-for-agent` in the file body.
-* Dependencies are read from the `**Blocked by:**` field; the orchestrator
-  skips tickets whose blockers haven't completed.
-* Unblocked tickets run in parallel. After a wave finishes, newly unblocked
-  tickets start in the next wave.
-* An agent run only counts as a success when the agent exits 0,
-  its worktree branch has new commits relative to the base branch,
-  and the test command (see `--test-cmd`), when there is one, exits
-  0 in that worktree.
-  Uncommitted changes left by the agent are auto-committed before
-  the check. On success, the ticket's status is updated to `done`
-  in-place. If the agent exits 0 but made no commits, or the test
-  command fails, the ticket is left `ready-for-agent` for a retry
-  and the test output is written to `<dir>/../logs/<ticket>.test.log`.
-  Failed tickets (non-zero exit) keep their status and block
-  dependents. The status display marks those dependents as blocked
-  and names the failed ticket.
-* After an agent finishes, redeye independently runs the test gate,
-  even if the agent already ran tests. Ticket gates and the final
-  review-fix gate announce the command, worktree, and timeout, then
-  report elapsed time every 15 seconds while waiting for it to finish.
-  A heartbeat means the command is still running; it does not prove
-  that individual tests are advancing. Test output is captured and
-  saved when the command finishes, and the completion message gives
-  the log path. The log is not a live stream.
-* A failed attempt is retried, up to `--retries` times, before the
-  ticket is recorded as failed. Non-zero exit, exit 0 with no new
-  commits, and a red test command all count as failures; a timeout
-  does not (see below). A retry continues an existing ticket branch
-  if it has commits ahead of base, preserving those commits and
-  merging in base if it has moved. Otherwise it starts fresh from
-  base. `--retries 0` disables retries. Each retry also raises the effort
-  level one rung up the provider's ladder: without `--effort` the
-  first retry uses `high`; with `--effort <level>` each retry
-  steps one level up from the previous attempt, stopping at the
-  provider's max (`max` for claude/pi, `high` for codex).
-  Retries are spaced with exponential backoff controlled by
-  `--retry-delay`: the first retry waits `--retry-delay` seconds,
-  the second waits double that, and so on. This lets provider
-  outages clear before burning the next attempt. Retry
-  logs are written to `<dir>/../logs/<ticket>.attempt<n>.log`
-  (and `.attempt<n>.test.log` for the test command) so the first
-  attempt's log is kept.
-* Each attempt at a ticket appends an entry to
-  `.scratch/<feature>/learnings.md`, next to `progress.md`. The
-  entry records what the orchestrator saw (the outcome, the agent's
-  exit code, the checklist items it reported, and the last lines of
-  the test or install log when one of those failed) and, when an
-  agent ran, the agent's own notes. The file is committed along with
-  `progress.md` and persists across runs. Each agent's prompt
-  includes the most
-  recent entries for its own ticket and the last successful entry of
-  each ticket that directly blocks it, so a retry can see why the
-  previous attempt failed. Agents keep their notes in
-  `.redeye/notes.md` inside the worktree. redeye collects
-  that file when the agent exits, and a self-ignoring
-  `.redeye/.gitignore` keeps it out of the agent's commits.
-* A ticket that exhausts all its retry attempts is excluded from
-  later waves in the same run. It stays `ready-for-agent` on disk
-  so a future run can pick it up, but it will not be re-started
-  within the current invocation. The final summary line includes
-  the count of failed tickets when any failed.
-* An agent still running at `--timeout` is killed. The kill is
-  reported in the status display and in the ticket log. It is not
-  treated as an agent failure: uncommitted changes in the worktree
-  are auto-committed, and the branch goes through the same
-  new-commits check, test gate, and merge as an agent that exited 0.
-  Opus tickets have taken over 12 minutes of API time, which is why
-  the default is an hour rather than the old 15 minutes.
-* Agents are spawned in their own process group (`detached:true`).
-  When the timeout fires or when you press Ctrl-C (SIGINT) or send
-  SIGTERM, the orchestrator kills the entire process group -- not
-  just the agent process -- so dev servers, watchers, and other
-  child processes are cleaned up. SIGINT exits 130 and SIGTERM
-  exits 143 after killing all running agents and restoring the
-  terminal.
-* For fast models that reliably finish tickets in a few minutes,
-  `--timeout 900` is a reasonable cap that catches stuck agents
-  sooner than the one-hour default.
-* `.scratch/` should be listed in your project's `.gitignore`.
-  The orchestrator force-adds and commits ticket files, `progress.md`,
-  `learnings.md` and review logs despite that rule. These records live
-  on the branch where the run merges its work. Agent logs and spec
-  files are not automatically force-added.
-* Agent logs are written to `<dir>/../logs/<ticket>.log`.
-* Provider commands are launched non-interactively with default flags
-  that grant the agent write access to the worktree, so tickets can
-  actually be implemented without a permission prompt:
-  * `claude`: `--print --dangerously-skip-permissions`
-  * `codex`: `exec --dangerously-bypass-approvals-and-sandbox`
-    (codex removed `--full-auto`; the workspace-write sandbox
-    cannot commit in a worktree because its `.git` link points
-    outside the tree)
-  * `pi`: `-p --verbose --approve --no-session --mode json`
-    (prompt delivered via temp file; `--approve` auto-accepts
-    tool-use proposals so the agent runs non-interactively)
-  * `hermes`: `--yolo chat --query-file - --quiet` (prompt read
-    from stdin; `--quiet` makes the turn one-shot so hermes exits
-    when done; `--yolo` skips approval prompts)
 
 
 ### `--spec <name>` option
