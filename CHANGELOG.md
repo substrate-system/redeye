@@ -1,8 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.1.12
 
-### Changed
+### Fixed
+
+Fix bug with "done" status.
 
 - **A ticket is done only when no box is open.** redeye used to tick
   every remaining checklist box when a ticket passed its test gate. It
