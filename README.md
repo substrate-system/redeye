@@ -1072,7 +1072,12 @@ Tickets run in "waves". A wave is a batch of tickets whose blockers are
 all done. The tickets in a wave run in parallel, up to `--concurrency`
 at once, and each ticket gets a worktree named after the ticket slug.
 `redeye` waits for the whole batch to finish, merges the branches of
-the tickets that succeeded, and marks them `done`. Then it looks for
+the tickets that succeeded, and marks them `done`. A ticket is marked
+done only when its test gate passes and no checklist box is open: a box
+counts as checked when it is `[x]` in the ticket file or the agent
+reported it. redeye never ticks a box itself. An incomplete ticket stays
+`ready-for-agent`, is not merged, blocks its dependents, and keeps its
+branch for the next run. Then it looks for
 tickets that are newly unblocked. Those form the next wave. This
 continues until no ticket is ready to run.
 

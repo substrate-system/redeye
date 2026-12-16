@@ -7,6 +7,7 @@ import {
     unlinkSync,
     readdirSync,
     statSync,
+    realpathSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname, basename, relative } from 'node:path'
@@ -376,7 +377,13 @@ function stripCheckboxPrefix (s:string):string {
     return s.replace(/^\s*[-*+]?\s*\[[ xX]\]\s+/, '')
 }
 
-type ParsedItem = { start:number; text:string }
+type ParsedItem = {
+    start:number;
+    text:string;
+    // Item text with whitespace collapsed, original case.
+    label:string;
+    checked:boolean;
+}
 
 // Parses the checklist items out of a ticket body. An item is its
 // checkbox line plus any immediately following indented lines
@@ -417,6 +424,8 @@ function parseChecklistItems (
         items.push({
             start,
             text: normalizeItemText(text),
+            label: text.replace(/\s+/g, ' ').trim(),
+            checked: m[2] !== ' ',
         })
     }
     return items
@@ -460,23 +469,22 @@ export function checkItems (
     ticket.body = body
 }
 
-// Checks off every remaining unchecked item in a ticket body,
-// ignoring fenced code blocks.
-function checkAllItems (body:string):string {
-    const lines = body.split('\n')
-    let inFence = false
-    for (let i = 0; i < lines.length; i++) {
-        if (/^\s*```/.test(lines[i])) {
-            inFence = !inFence
-            continue
-        }
-        if (inFence) continue
-        lines[i] = lines[i].replace(
-            UNCHECKED_BOX_RE,
-            '$1[x]'
+// Returns the texts of the boxes in a ticket file that are still
+// open: not `[x]` in the file and not among the items the agent
+// reported. Matching is the same as checkItems. Pure; it writes
+// nothing.
+export function findOpenBoxes (
+    body:string,
+    completedItems:string[]
+):string[] {
+    const reported = new Set(
+        completedItems.map(item =>
+            normalizeItemText(stripCheckboxPrefix(item))
         )
-    }
-    return lines.join('\n')
+    )
+    return parseChecklistItems(body.split('\n'))
+        .filter(item => !item.checked && !reported.has(item.text))
+        .map(item => item.label)
 }
 
 export function markDone (ticket:Ticket):void {
@@ -489,10 +497,8 @@ export function markDone (ticket:Ticket):void {
     } catch {
         body = ticket.body
     }
-    // A done ticket's items are complete by definition, so check
-    // off anything the agent did not report instead of leaving
-    // the file claiming done with unchecked items.
-    body = checkAllItems(body)
+    // Boxes are evidence, not bookkeeping: only the status line
+    // changes, never a box.
     const updated = body.replace(
         STATUS_LINE_RE,
         (_, lead:string) => `${lead}**Status:** done`
@@ -1791,6 +1797,13 @@ async function runTestGate (opts:{
     return true
 }
 
+// What a conflict respawn came to. `incomplete` carries the boxes
+// still open after the respawned agent's work passed its test gate.
+type RespawnResult =
+    { kind:'merged' }|
+    { kind:'failed' }|
+    { kind:'incomplete', openBoxes:string[], completedItems:string[] }
+
 // Re-runs the agent in a ticket's existing worktree
 // after a merge conflict, then retries the merge once.
 // Called at most once per ticket per wave.
@@ -1815,7 +1828,7 @@ async function respawnAndRetryMerge (opts:{
     onLine?:(msg:string) => void
     // called with every agent result, for the run's stats tally
     onAgentRun?:(result:AgentResult) => void
-}):Promise<boolean> {
+}):Promise<RespawnResult> {
     const log = (msg:string):void => {
         if (opts.onLine) {
             opts.onLine(msg)
@@ -1847,7 +1860,7 @@ async function respawnAndRetryMerge (opts:{
             log,
             registry: runningAgents,
         })
-        if (!installed) return false
+        if (!installed) return { kind: 'failed' }
     }
 
     const prompt = renderMergePrompt(
@@ -1887,7 +1900,7 @@ async function respawnAndRetryMerge (opts:{
         } else {
             console.log(msg2)
         }
-        return false
+        return { kind: 'failed' }
     }
 
     const passed = await runTestGate({
@@ -1904,7 +1917,26 @@ async function respawnAndRetryMerge (opts:{
             `  ${opts.ticket.filename}: tests failed ` +
             'after conflict respawn; not merging'
         )
-        return false
+        return { kind: 'failed' }
+    }
+
+    // Done means every box is checked in the file or reported, on
+    // this path as on the first attempt's.
+    const openBoxes = findOpenBoxes(
+        readWorktreeTicket(opts, opts.worktreePath),
+        result.completedItems
+    )
+    if (openBoxes.length > 0) {
+        log([
+            `  ${opts.ticket.filename}: incomplete after conflict ` +
+            `respawn; ${openBoxes.length} box(es) still open:`,
+            ...openBoxes.map(b => `    - ${b}`),
+        ].join('\n'))
+        return {
+            kind: 'incomplete',
+            openBoxes,
+            completedItems: result.completedItems,
+        }
     }
 
     const mergeResult = await mergeBranch(
@@ -1928,7 +1960,7 @@ async function respawnAndRetryMerge (opts:{
             }
         }
     }
-    return mergeResult.success
+    return { kind: mergeResult.success ? 'merged' : 'failed' }
 }
 
 export const DEFAULT_RETRIES = 3
@@ -2020,6 +2052,16 @@ type TicketOutcome =
         // agent's real exit code is agentRun.exitCode
         exitCode:number
         completedItems:string[]
+        agentRun:AgentRunRecord
+    }
+    | {
+        // Test gate passed but a box in the ticket file is open
+        kind:'failed'
+        reason:'incomplete'
+        branchName:string
+        exitCode:number
+        completedItems:string[]
+        openBoxes:string[]
         agentRun:AgentRunRecord
     }
     | {
@@ -2569,6 +2611,26 @@ async function installDeps (
 
 // One attempt at a ticket: a fresh worktree, one agent run,
 // and the checks that decide whether the branch can merge.
+// The ticket file's text as the agent left it in the worktree.
+// A ticket the branch does not carry (`.scratch/` can be ignored)
+// falls back to the base checkout's copy.
+function readWorktreeTicket (
+    opts:{ repoRoot:string; ticket:Ticket },
+    worktreePath:string
+):string {
+    const { ticket } = opts
+    try {
+        const dir = realpathSync(dirname(ticket.filepath))
+        const rel = relative(
+            realpathSync(opts.repoRoot),
+            join(dir, basename(ticket.filepath))
+        )
+        return readFileSync(join(worktreePath, rel), 'utf8')
+    } catch {
+        return readFileSync(ticket.filepath, 'utf8')
+    }
+}
+
 // A failed attempt removes its worktree before returning.
 async function runTicketAttempt (
     opts:TicketAttemptOpts&{
@@ -2853,6 +2915,30 @@ async function runTicketAttempt (
         }
     }
 
+    // Done means every box is checked in the file or reported.
+    // Runs before review so an incomplete ticket spends none.
+    const openBoxes = findOpenBoxes(
+        readWorktreeTicket(opts, worktree.worktreePath),
+        agentResult.completedItems
+    )
+    if (openBoxes.length > 0) {
+        d.log([
+            `  ${ticket.filename}: incomplete; ` +
+            `${openBoxes.length} box(es) still open:`,
+            ...openBoxes.map(b => `    - ${b}`),
+        ].join('\n'))
+        await removeWorktreeQuietly(worktree.worktreePath, d)
+        return {
+            kind: 'failed',
+            reason: 'incomplete',
+            branchName: worktree.branchName,
+            exitCode: 1,
+            completedItems: agentResult.completedItems,
+            openBoxes,
+            agentRun,
+        }
+    }
+
     if (opts.adversarial) {
         return runAdversarialLoop({
             opts,
@@ -2934,6 +3020,13 @@ function attemptEntry (opts:{
                     return {
                         ...base,
                         outcome: 'review',
+                        run: outcome.agentRun,
+                        effort,
+                    }
+                case 'incomplete':
+                    return {
+                        ...base,
+                        outcome: 'incomplete',
                         run: outcome.agentRun,
                         effort,
                     }
@@ -3070,6 +3163,13 @@ async function runTicketAttempts (
         if (outcome.kind === 'unresolved') {
             return { result: outcome, stop: true }
         }
+        // A retry cannot tick a box the agent left open
+        if (
+            outcome.kind === 'failed' &&
+            outcome.reason === 'incomplete'
+        ) {
+            return { result: outcome, stop: true }
+        }
         if (outcome.kind === 'provider-error') {
             return { result: outcome, stop: true }
         }
@@ -3081,8 +3181,9 @@ async function runTicketAttempts (
 }
 
 function failureNote (
-    reason:'exit'|'tests'|'install'|'review'
+    reason:'exit'|'tests'|'install'|'review'|'incomplete'
 ):string {
+    if (reason === 'incomplete') return 'incomplete: boxes open'
     if (reason === 'tests') return 'tests failed'
     if (reason === 'install') return 'install failed'
     if (reason === 'review') return 'review failed'
@@ -3161,6 +3262,7 @@ function explainOpen (
     tickets:ReadonlyArray<Ticket>,
     failedKeys:ReadonlySet<string>,
     warnings:ReadonlyArray<BlockerWarning>,
+    incomplete:ReadonlyMap<string, ReadonlyArray<string>> = new Map(),
 ):string[] {
     const remaining = tickets.filter(
         t => t.status === 'ready-for-agent'
@@ -3176,6 +3278,27 @@ function explainOpen (
         dead.get(ticketKey(t.feature, t.num)) ?? []
     )
     const lines:string[] = []
+
+    const stuck = tickets.filter(
+        t => incomplete.has(ticketKey(t.feature, t.num))
+    )
+    if (stuck.length > 0) {
+        const n = stuck.length
+        lines.push(
+            '',
+            `${n} ticket${n === 1 ? ' was' : 's were'} left ` +
+            'incomplete. The tests passed, but these boxes are ' +
+            'still open:',
+        )
+        for (const t of stuck) {
+            lines.push(`  ${ticketLabel(toRef(t))}`)
+            for (const box of incomplete.get(
+                ticketKey(t.feature, t.num)
+            ) ?? []) {
+                lines.push(`    - ${box}`)
+            }
+        }
+    }
 
     const human = tickets.filter(t => t.status === HUMAN_STATUS)
     if (human.length > 0) {
@@ -3266,6 +3389,7 @@ export function renderFinishSummary (
     totalCompleted:number,
     failedKeys:ReadonlySet<string>,
     warnings:ReadonlyArray<BlockerWarning> = [],
+    incomplete:ReadonlyMap<string, ReadonlyArray<string>> = new Map(),
 ):string {
     const remaining = tickets.filter(
         t => t.status === 'ready-for-agent'
@@ -3312,7 +3436,9 @@ export function renderFinishSummary (
         }
     }
 
-    lines.push(...explainOpen(tickets, failedKeys, warnings))
+    lines.push(
+        ...explainOpen(tickets, failedKeys, warnings, incomplete)
+    )
     return lines.join('\n')
 }
 
@@ -3433,6 +3559,47 @@ function runProgress (tickets:ReadonlyArray<Ticket>):RunProgress {
     }
 }
 
+type Gate =
+    { kind:'ok' }|
+    { kind:'tests' }|
+    { kind:'incomplete', openBoxes:string[] }
+
+// The done gate for the in-place path: the test command in the
+// project directory, then the open-box check on the ticket file.
+async function gateInPlace (opts:{
+    ticket:Ticket
+    testCmd:string
+    timeout:number
+    logsDir:string
+    reported:string[]
+    log:(msg:string) => void
+}):Promise<Gate> {
+    const passed = await runTestGate({
+        testCmd: opts.testCmd,
+        ticket: opts.ticket,
+        worktreePath: process.cwd(),
+        timeout: opts.timeout,
+        logsDir: opts.logsDir,
+        log: opts.log,
+        registry: runningAgents,
+    })
+    if (!passed) return { kind: 'tests' }
+    let body:string
+    try {
+        body = readFileSync(opts.ticket.filepath, 'utf8')
+    } catch {
+        body = opts.ticket.body
+    }
+    const openBoxes = findOpenBoxes(body, opts.reported)
+    if (openBoxes.length === 0) return { kind: 'ok' }
+    opts.log([
+        `  ${opts.ticket.filename}: incomplete; ` +
+        `${openBoxes.length} box(es) still open:`,
+        ...openBoxes.map(b => `    - ${b}`),
+    ].join('\n'))
+    return { kind: 'incomplete', openBoxes }
+}
+
 export async function runWaves (
     tickets:Ticket[],
     specBody:string,
@@ -3469,6 +3636,8 @@ export async function runWaves (
     let waveNum = 0
     const failedKeys = new Set<string>()
     const session = sessionTickets(tickets)
+    // ticketKey -> box texts, for the finish summary
+    const incompleteBoxes = new Map<string, string[]>()
     // Every agent the run spawns, for the stats line at the end
     let runStats = emptyRunStats()
 
@@ -3583,14 +3752,27 @@ export async function runWaves (
                     })
                     tally(result)
                 }
-                return { ticket: t, result }
+                // The same done gate as runWavesIsolated, run in
+                // the project directory: tests first, then boxes.
+                let gate:Gate = { kind: 'ok' }
+                if (result.exitCode === 0) {
+                    gate = await gateInPlace({
+                        ticket: t,
+                        testCmd,
+                        timeout,
+                        logsDir,
+                        reported: result.completedItems,
+                        log: (m) => d.log(m),
+                    })
+                }
+                return { ticket: t, result, gate }
             }
         )
 
         let waveCompleted = 0
         for (const r of results) {
             if (r.status === 'rejected') continue
-            const { ticket, result } = r.value
+            const { ticket, result, gate } = r.value
             if (result.exitCode !== 0) {
                 failedKeys.add(
                     ticketKey(ticket.feature, ticket.num)
@@ -3602,6 +3784,24 @@ export async function runWaves (
                     `  ${ticket.filename}: ` +
                     `agent exited ${result.exitCode}`
                 )
+                continue
+            }
+
+            if (gate.kind !== 'ok') {
+                failedKeys.add(
+                    ticketKey(ticket.feature, ticket.num)
+                )
+                d.setTicketStatus(
+                    ticket.num, 'failed', ticket.feature
+                )
+                if (gate.kind === 'incomplete') {
+                    incompleteBoxes.set(
+                        ticketKey(ticket.feature, ticket.num),
+                        gate.openBoxes
+                    )
+                    // Reported items stay on record in the file.
+                    checkItems(ticket, result.completedItems)
+                }
                 continue
             }
 
@@ -3645,7 +3845,8 @@ export async function runWaves (
         t => t.status === 'ready-for-agent'
     )
     d.log('\n' + renderFinishSummary(
-        tickets, totalCompleted, failedKeys, warnings
+        tickets, totalCompleted, failedKeys, warnings,
+        incompleteBoxes
     ))
     const statsLine = renderRunStats(runStats)
     if (statsLine) d.log(statsLine)
@@ -3779,6 +3980,8 @@ export async function runWavesIsolated (opts:{
     let totalCompleted = 0
     let waveNum = 0
     const failedKeys = new Set<string>()
+    // Open boxes of each ticket declared incomplete, for the summary
+    const incompleteBoxes = new Map<string, string[]>()
     const session = sessionTickets(opts.tickets)
     // Every agent the run spawns, for the stats line at the end
     let runStats = emptyRunStats()
@@ -3995,8 +4198,14 @@ export async function runWavesIsolated (opts:{
                 d.setTicketStatus(
                     ticket.num, 'failed', ticket.feature
                 )
-                if (outcome.reason === 'exit') {
+                if (
+                    outcome.reason === 'exit' ||
+                    outcome.reason === 'incomplete'
+                ) {
                     checkItems(ticket, outcome.completedItems)
+                }
+                if (outcome.reason === 'incomplete') {
+                    incompleteBoxes.set(key, outcome.openBoxes)
                 }
                 checkTicket(tracker.dataFor(ticket.feature), ticket.num, {
                     branch: outcome.branchName,
@@ -4141,7 +4350,7 @@ export async function runWavesIsolated (opts:{
                     const worktreePath = wtKey ?
                         worktreePathsByKey.get(wtKey) :
                         undefined
-                    const recovered =
+                    const respawn:RespawnResult =
                         opts.conflictStrategy === 'respawn' &&
                         worktreePath ?
                             await respawnAndRetryMerge({
@@ -4167,9 +4376,9 @@ export async function runWavesIsolated (opts:{
                                 onLine: (msg) => d.log(msg),
                                 onAgentRun,
                             }) :
-                            false
+                            { kind: 'failed' }
 
-                    if (recovered) {
+                    if (respawn.kind === 'merged') {
                         markDone(ticket)
                         doneThisWave.push(ticket)
                         waveCompleted++
@@ -4210,12 +4419,45 @@ export async function runWavesIsolated (opts:{
                             }
                         }
                     } else {
-                        failedKeys.add(
-                            ticketKey(ticket.feature, ticket.num)
+                        const respawnKey = ticketKey(
+                            ticket.feature, ticket.num
                         )
+                        failedKeys.add(respawnKey)
                         d.setTicketStatus(
                             ticket.num, 'failed', ticket.feature
                         )
+                        if (respawn.kind === 'incomplete') {
+                            // Same outcome as an incomplete first
+                            // attempt: reported items are written,
+                            // the status stays, the branch is kept.
+                            incompleteBoxes.set(
+                                respawnKey, respawn.openBoxes
+                            )
+                            checkItems(
+                                ticket, respawn.completedItems
+                            )
+                            checkTicket(
+                                tracker.dataFor(ticket.feature),
+                                ticket.num,
+                                {
+                                    branch: branchResult.branch,
+                                    exitCode: 1,
+                                    done: false,
+                                }
+                            )
+                            await saveProgress(
+                                repoRoot,
+                                tracker.pathFor(ticket.feature),
+                                tracker.dataFor(ticket.feature),
+                                `redeye: ${ticket.filename} ` +
+                                failureNote('incomplete'),
+                                d,
+                            )
+                            await commitTicketFiles(
+                                repoRoot, [ticket], d
+                            )
+                            continue
+                        }
                         d.log(
                             `  ${ticket.filename}: merge failed, ` +
                             'staying ready-for-agent'
@@ -4398,7 +4640,8 @@ export async function runWavesIsolated (opts:{
         t => t.status === 'ready-for-agent'
     )
     d.log('\n' + renderFinishSummary(
-        opts.tickets, totalCompleted, failedKeys, opts.warnings ?? []
+        opts.tickets, totalCompleted, failedKeys, opts.warnings ?? [],
+        incompleteBoxes
     ))
     const statsLine = renderRunStats(runStats)
     if (statsLine) d.log(statsLine)

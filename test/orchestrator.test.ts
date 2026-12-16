@@ -17,6 +17,7 @@ import {
     markDone,
     markHuman,
     checkItems,
+    findOpenBoxes,
     COMPLETED_RE,
     TOOL_USE_RE,
     renderPrompt,
@@ -1719,6 +1720,52 @@ test('checkItems checks off matching items on disk', t => {
     )
 })
 
+// -- findOpenBoxes --
+
+test('findOpenBoxes returns [] for a ticket with no boxes', t => {
+    const body = '# T\n\n**Status:** ready-for-agent\n\nno boxes\n'
+    t.deepEqual(findOpenBoxes(body, []), [], 'no boxes')
+    t.deepEqual(findOpenBoxes(body, ['stray']), [], 'no boxes, report')
+})
+
+test('findOpenBoxes treats [x] in the file as checked', t => {
+    const body = '- [x] one\n- [X] two\n'
+    t.deepEqual(findOpenBoxes(body, []), [], 'all checked in file')
+})
+
+test('findOpenBoxes treats reported items as checked', t => {
+    const body = '- [ ] first item\n- [ ] second item\n'
+    t.deepEqual(
+        findOpenBoxes(body, ['first item', '[x] SECOND  item']),
+        [],
+        'all reported'
+    )
+})
+
+test('findOpenBoxes returns the boxes left open', t => {
+    const body = [
+        '- [ ] first item',
+        '- [ ] Second item',
+        '  wrapped here',
+        '- [x] third item',
+    ].join('\n')
+    t.deepEqual(
+        findOpenBoxes(body, ['first item']),
+        ['Second item wrapped here'],
+        'one of two reported'
+    )
+})
+
+test('findOpenBoxes ignores boxes inside fenced blocks', t => {
+    const body = [
+        '- [x] real item',
+        '```md',
+        '- [ ] example box',
+        '```',
+    ].join('\n')
+    t.deepEqual(findOpenBoxes(body, []), [], 'fenced box ignored')
+})
+
 test('checkItems is a no-op for empty list', t => {
     const dir = tmp()
     const filepath = join(dir, '01-noop.md')
@@ -1905,7 +1952,7 @@ test('checkItems does not touch items inside code fences', t => {
     )
 })
 
-test('markDone checks off all remaining items', t => {
+test('markDone leaves open and checked boxes as they are', t => {
     const dir = tmp()
     const filepath = join(dir, '01-done-items.md')
     const body = [
@@ -1937,11 +1984,9 @@ test('markDone checks off all remaining items', t => {
         onDisk.includes('**Status:** done'),
         'status set to done'
     )
-    t.equal(
-        onDisk.includes('- [ ]'),
-        false,
-        'no unchecked items remain'
-    )
+    t.ok(onDisk.includes('- [ ] first item'), 'open box kept open')
+    t.ok(onDisk.includes('- [x] second item'), 'checked box kept')
+    t.ok(onDisk.includes('- [ ] third item'), 'open box kept open')
     t.equal(ticket.status, 'done', 'in-memory status')
 })
 
@@ -1986,8 +2031,8 @@ test('markDone keeps on-disk edits missing from ticket.body', t => {
         'merged checked item preserved'
     )
     t.ok(
-        onDisk.includes('- [x] a new later item'),
-        'new item from disk also checked'
+        onDisk.includes('- [ ] a new later item'),
+        'new item from disk left open'
     )
     t.ok(
         !onDisk.includes('- [ ] first item'),
@@ -2260,6 +2305,27 @@ test('renderPrompt includes the test command',
             prompt.includes('npm run check'),
             'names the test command'
         )
+    })
+
+test('renderPrompt says an unchecked item keeps the ticket open',
+    t => {
+        const ticket = makeTicket({
+            num: 1,
+            filename: '01-thing.md',
+        })
+        for (const testCmd of ['npm run check', '']) {
+            const prompt = renderPrompt(
+                'spec body here', ticket, { testCmd }
+            )
+            const rule = prompt.split('\n').find(line =>
+                /unchecked/i.test(line) && /open/i.test(line) &&
+                    /merge/i.test(line))
+            t.ok(
+                rule,
+                'rule ties an unchecked item to an open ticket ' +
+                    `(testCmd: ${JSON.stringify(testCmd)})`
+            )
+        }
     })
 
 test('renderPrompt with an empty test command names no gate',
@@ -3225,7 +3291,7 @@ test('runWaves completes unblocked tickets', async t => {
         await runWaves(
             tickets, 'test spec',
             MOCK_PASS, null, 10, logsDir,
-            'npm test',
+            'true',
         )
     } finally {
         process.chdir(originalCwd)
@@ -3284,7 +3350,7 @@ test('runWaves respects dependency order', async t => {
         await runWaves(
             tickets, 'test spec',
             MOCK_PASS, null, 10, logsDir,
-            'npm test',
+            'true',
         )
     } finally {
         process.chdir(originalCwd)
@@ -3327,7 +3393,7 @@ test('runWaves stops dependents when agent fails', async t => {
         await runWaves(
             tickets, 'test spec',
             MOCK_FAIL, null, 10, logsDir,
-            'npm test',
+            'true',
         )
     } finally {
         process.chdir(originalCwd)
@@ -3366,7 +3432,7 @@ test('runWaves writes log files', async t => {
         await runWaves(
             tickets, 'test spec',
             MOCK_PASS, null, 10, logsDir,
-            'npm test',
+            'true',
         )
     } finally {
         process.chdir(originalCwd)
@@ -3404,7 +3470,7 @@ test('runWaves skips already-done tickets', async t => {
         await runWaves(
             tickets, 'test spec',
             MOCK_PASS, null, 10, logsDir,
-            'npm test',
+            'true',
         )
     } finally {
         process.chdir(originalCwd)
@@ -3460,7 +3526,7 @@ test('runWaves handles parallel independent tickets', async t => {
         await runWaves(
             tickets, 'test spec',
             MOCK_PASS, null, 10, logsDir,
-            'npm test',
+            'true',
         )
     } finally {
         process.chdir(originalCwd)
@@ -3475,6 +3541,7 @@ test('runWaves handles parallel independent tickets', async t => {
     }
 
     const logs = readdirSync(logsDir)
+        .filter(f => !f.endsWith('.test.log'))
     t.equal(logs.length, 4, 'all four logs written')
 })
 
@@ -3500,7 +3567,7 @@ test('runWaves returns allDone:true when all tickets ' +
         const result = await runWaves(
             tickets, 'test spec',
             MOCK_PASS, null, 10, logsDir,
-            'npm test',
+            'true',
         )
         t.equal(
             result.allDone, true,
@@ -3531,7 +3598,7 @@ test('runWaves returns allDone:false when agent fails',
             const result = await runWaves(
                 tickets, 'test spec',
                 MOCK_FAIL, null, 10, logsDir,
-                'npm test',
+                'true',
             )
             t.equal(
                 result.allDone, false,
@@ -3580,7 +3647,7 @@ test('runWaves - a failed ticket is not re-run in a later wave',
             await runWaves(
                 tickets, 'test spec',
                 MOCK_FAIL_TICKET_01, null, 10, logsDir,
-                'npm test',
+                'true',
                 undefined, undefined, undefined, 0,
             )
 
@@ -4676,7 +4743,7 @@ test('runWaves retries a failed agent with escalated effort',
             const result = await runWaves(
                 tickets, 'test spec',
                 join(binDir, 'pi'), null, 10, logsDir,
-                'npm test',
+                'true',
                 undefined, undefined, undefined, 1, 0,
             )
             t.equal(result.allDone, true, 'all done after retry')
@@ -4718,7 +4785,7 @@ test('runWaves waits retryDelay seconds before a retry', async t => {
         const result = await runWaves(
             tickets, 'test spec',
             join(binDir, 'pi'), null, 10, logsDir,
-            'npm test',
+            'true',
             undefined, undefined, undefined, 1, 0.1,
         )
         const elapsed = Date.now() - start
@@ -5547,7 +5614,7 @@ test('runWaves never runs more agents than concurrency ' +
         await runWaves(
             tickets, 'test spec',
             MOCK_CONCURRENT, null, 10, logsDir,
-            'npm test',
+            'true',
             undefined, undefined, undefined,
             0, 0,
             2,
@@ -5590,6 +5657,43 @@ test('renderFinishSummary is one line with no human tickets', t => {
     t.ok(out.includes('1 failed'), 'counts failed')
     t.ok(!out.includes(HUMAN_STATUS), 'no human section')
 })
+
+test('renderFinishSummary names an incomplete ticket and its boxes',
+    t => {
+        const tickets = [
+            makeTicket({
+                num: 3,
+                filename: '03-gate.md',
+                status: 'ready-for-agent',
+            }),
+        ]
+        const key = ticketKey('', 3)
+        const out = renderFinishSummary(
+            tickets, 0, new Set([key]), [],
+            new Map([[key, ['wire the flag', 'add the docs']]])
+        )
+        t.ok(out.includes('03-gate.md'), 'names the ticket')
+        t.ok(out.includes('wire the flag'), 'first open box')
+        t.ok(out.includes('add the docs'), 'second open box')
+    })
+
+test('renderFinishSummary lists no boxes without incomplete tickets',
+    t => {
+        const tickets = [
+            makeTicket({
+                num: 3,
+                filename: '03-gate.md',
+                status: 'ready-for-agent',
+            }),
+        ]
+        const key = ticketKey('', 3)
+        const plain = renderFinishSummary(tickets, 0, new Set([key]))
+        const empty = renderFinishSummary(
+            tickets, 0, new Set([key]), [], new Map()
+        )
+        t.equal(empty, plain, 'an empty map adds nothing')
+        t.ok(!plain.includes('03-gate.md'), 'failed ticket not named')
+    })
 
 test('renderFinishSummary AC2.2: names a blocker outside the run',
     t => {
@@ -5872,7 +5976,7 @@ test('runWaves with nothing runnable reports no blocked tickets',
             const result = await runWaves(
                 tickets, 'test spec',
                 MOCK_PASS, null, 10, logsDir,
-                'npm test', display,
+                'true', display,
             )
             t.equal(result.allDone, false,
                 'ticket 3 is still waiting, so not allDone')
@@ -5925,7 +6029,7 @@ test('runWaves with only human tickets logs them and is allDone',
             const result = await runWaves(
                 tickets, 'test spec',
                 MOCK_PASS, null, 10, logsDir,
-                'npm test', display,
+                'true', display,
             )
             t.equal(result.allDone, true,
                 'nothing left for an agent, so allDone')

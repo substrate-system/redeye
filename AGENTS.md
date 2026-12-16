@@ -1,6 +1,6 @@
 # redeye
 
-Last verified: 2026-11-23
+Last verified: 2026-12-16
 
 Small orchestrator that runs a single-agent session per issue. It
 loads tickets from `.scratch/<feature>/issues/`, runs the ready ones
@@ -194,6 +194,11 @@ its tests.
 - A throw inside one ticket attempt fails that ticket, never the
   wave. Every terminal failure is recorded in `progress.md` with
   `done:false`.
+- A ticket is marked done only after its test gate passes and
+  `findOpenBoxes` finds no open box, on every path to `markDone`
+  (first attempt, conflict respawn, in-place `runWaves`). redeye never
+  ticks a box itself; an incomplete ticket keeps its branch, is not
+  merged or retried, and joins the failed set.
 - Learnings, the end-of-run review pass and stats are advisory:
   their errors are logged through the display and never change a
   ticket outcome, a retry decision, `allDone` or the exit code.

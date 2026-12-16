@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **A ticket is done only when no box is open.** redeye used to tick
+  every remaining checklist box when a ticket passed its test gate. It
+  no longer ticks any box. A ticket whose agent left a box open now
+  stays `ready-for-agent`, is not merged, and keeps its branch for the
+  next run. The output names the ticket and its open boxes. Runs
+  outside a git repo now run the test command as a gate too. The agent
+  prompt says that an unchecked item keeps the ticket open.
+
 ## 0.1.11
 
 ### Fixed

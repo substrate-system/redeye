@@ -25,6 +25,7 @@ export const LEARNING_OUTCOMES = [
     'install',
     'review',
     'no-commits',
+    'incomplete',
     'error',
     'merge',
 ] as const
@@ -64,7 +65,7 @@ type AgentFields = { run:AgentRunRecord; effort?:string }
 type LogTail = { logName:string; logTail:string }
 
 export type EntryInput = EntryBase&(
-    | (AgentFields&{ outcome:'done'|'exit'|'no-commits'|'review' })
+    | (AgentFields&{ outcome:'done'|'exit'|'no-commits'|'review'|'incomplete' })
     | (AgentFields&LogTail&{ outcome:'tests' })
     | (LogTail&{ outcome:'install' })
     | { outcome:'error'; error:string }
@@ -199,6 +200,9 @@ export function renderEntry (input:EntryInput):string {
         case 'no-commits':
             description = 'no commits'
             break
+        case 'incomplete':
+            description = 'incomplete (open boxes)'
+            break
         case 'error':
             description = 'error'
             break
@@ -225,6 +229,7 @@ export function renderEntry (input:EntryInput):string {
         case 'done':
         case 'exit':
         case 'review':
+        case 'incomplete':
         case 'no-commits': {
             const run = input.run
             const summary = renderAgentSummary(run, input.effort)

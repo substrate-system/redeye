@@ -53,12 +53,17 @@ export function subagentRule (
     ]
 }
 
+function openItemSentence (subject:string):string {
+    return 'Any checklist item you leave unchecked keeps the ' +
+        `${subject} open and unmerged.`
+}
+
 export function testGateRule (testCmd:string, subject:string):string {
     if (testCmd === '') {
         return '- Before each commit, run the tests relevant ' +
             'to what you changed. Do not commit with failing ' +
             'tests. The orchestrator runs no test command ' +
-            `for this ${subject}.`
+            `for this ${subject}. ${openItemSentence(subject)}`
     }
     return '- While iterating, run only the tests ' +
         'relevant to what you changed. Run ' +
@@ -67,7 +72,7 @@ export function testGateRule (testCmd:string, subject:string):string {
         'not commit with failing tests. The ' +
         'orchestrator runs the same command after ' +
         `you exit and rejects the ${subject} if it ` +
-        'fails.'
+        `fails. ${openItemSentence(subject)}`
 }
 
 export const LINT_RULE = '- If the project has a lint script, run it ' +

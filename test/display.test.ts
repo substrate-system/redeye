@@ -2,7 +2,8 @@ import { test } from './shard.js'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-    mkdirSync, writeFileSync, mkdtempSync, rmSync,
+    mkdirSync, writeFileSync, mkdtempSync, rmSync, readdirSync,
+    readFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { execSync } from 'node:child_process'
@@ -3118,4 +3119,104 @@ test('RecordingDisplay records setRoundLabel calls', t => {
         [1, 'feat', 'review 2/3'],
         'args match'
     )
+})
+
+// -- done gate in runWaves (no git worktrees) --
+
+const TWO_BOXES = '# Test\n\n**Status:** ready-for-agent\n\n' +
+    '- [%1] first thing\n- [%2] second thing\n'
+
+// Runs one ticket through runWaves in a temp repo and returns
+// what the run left behind.
+async function runGateTicket (
+    body:string,
+    testCmd:string,
+):Promise<{
+    allDone:boolean
+    status:string
+    logs:string[]
+    testLogs:string[]
+    log:string
+}> {
+    const base = initTempGitRepo()
+    try {
+        const issuesDir = join(base, 'issues')
+        const logsDir = join(base, 'logs')
+        mkdirSync(issuesDir)
+        writeFileSync(join(issuesDir, '01-a.md'), body)
+        const tickets = scanTickets(issuesDir)
+        const display = new RecordingDisplay()
+        const originalCwd = process.cwd()
+        process.chdir(base)
+        let allDone:boolean
+        try {
+            const res = await runWaves(
+                tickets, 'test spec', MOCK_AGENT_PASS, null, 10,
+                logsDir, testCmd, display, undefined, undefined, 0,
+            )
+            allDone = res.allDone
+        } finally {
+            process.chdir(originalCwd)
+        }
+        const files = readdirSync(logsDir)
+        const testLogs = files
+            .filter(f => f.endsWith('.test.log'))
+            .map(f => readFileSync(join(logsDir, f), 'utf8'))
+        return {
+            allDone,
+            status: mustFind(tickets, 1).status,
+            logs: files,
+            testLogs,
+            log: display.getCallsByMethod('log')
+                .map(a => a[0]).join('\n'),
+        }
+    } finally {
+        rmSync(base, { recursive: true, force: true })
+    }
+}
+
+test('runWaves: a failing test command keeps the ticket ready', async t => {
+    const r = await runGateTicket(
+        '# Test\n\n**Status:** ready-for-agent', 'false'
+    )
+    t.equal(r.status, 'ready-for-agent', 'ticket not done')
+    t.equal(r.allDone, false, 'run is not all done')
+})
+
+test('runWaves: an open box keeps the ticket ready', async t => {
+    const r = await runGateTicket(
+        TWO_BOXES.replace('%1', ' ').replace('%2', ' '), 'true'
+    )
+    t.equal(r.status, 'ready-for-agent', 'ticket not done')
+    t.equal(r.allDone, false, 'run is not all done')
+    t.ok(r.log.includes('first thing'), 'log names the open box')
+    t.ok(r.log.includes('second thing'), 'log names the open box')
+})
+
+test('runWaves: an empty test command still checks boxes', async t => {
+    const r = await runGateTicket(
+        TWO_BOXES.replace('%1', ' ').replace('%2', 'x'), ''
+    )
+    t.equal(r.status, 'ready-for-agent', 'ticket not done')
+    t.equal(r.allDone, false, 'run is not all done')
+})
+
+test('runWaves: test output goes to the per-ticket test log', async t => {
+    const r = await runGateTicket(
+        '# Test\n\n**Status:** ready-for-agent',
+        'echo gate-output-marker'
+    )
+    t.equal(r.testLogs.length, 1, 'one test log')
+    t.ok(
+        r.testLogs[0]?.includes('gate-output-marker'),
+        'log holds the command output'
+    )
+})
+
+test('runWaves: all boxes checked and tests passing is done', async t => {
+    const r = await runGateTicket(
+        TWO_BOXES.replace('%1', 'x').replace('%2', 'x'), 'true'
+    )
+    t.equal(r.status, 'done', 'ticket done')
+    t.equal(r.allDone, true, 'run is all done')
 })

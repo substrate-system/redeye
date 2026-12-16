@@ -10644,3 +10644,356 @@ test('CLI subprocess - the review role string\'s extra args reach ' +
         rmSync(templateDir, { recursive: true, force: true })
     }
 })
+
+// ---- Done gate: open boxes keep a ticket ready-for-agent ----
+
+const MOCK_BOXES = join(
+    process.cwd(), 'test', 'mock-agent-boxes.js'
+)
+const BOX_ONE = 'first box'
+const BOX_TWO = 'second box'
+
+function boxTicketBody (opts:{
+    boxes:string[]
+    blockers?:number[]
+}):string {
+    const lines = [
+        '# Box ticket',
+        '',
+        '**Status:** ready-for-agent',
+    ]
+    if (opts.blockers && opts.blockers.length > 0) {
+        lines.push(`**Blocked by:** ${opts.blockers.join(', ')}`)
+    }
+    lines.push('', '## Acceptance criteria', '')
+    for (const box of opts.boxes) lines.push(`- [ ] ${box}`)
+    return lines.join('\n') + '\n'
+}
+
+type BoxRun = {
+    allDone:boolean
+    tickets:Ticket[]
+    base:string
+    branches:string
+    runs:number
+    projectDir:string
+    logged:string
+}
+
+// Runs the mock agent over tickets written from `bodies`, in a temp
+// repo, and reports what is left on disk. `env` drives the mock.
+async function runBoxes (opts:{
+    bodies:string[]
+    env:Record<string, string>
+    testCmd?:string
+    retries?:number
+    // the first merge of ticket 1's branch conflicts, so the
+    // agent is respawned to resolve it
+    conflictOnce?:boolean
+}):Promise<BoxRun> {
+    const projectDir = initTempGitRepo()
+    const fakeGit = opts.conflictOnce ?
+        installMergeFailOnceGit(
+            `${projectDir.split('/').pop()}--01-ticket1`
+        ) :
+        null
+    const issuesDir = join(projectDir, 'issues')
+    const logsDir = join(projectDir, '.logs')
+    mkdirSync(issuesDir)
+    opts.bodies.forEach((body, i) => {
+        writeFileSync(
+            join(issuesDir, `0${i + 1}-ticket${i + 1}.md`), body
+        )
+    })
+    const tickets = scanTickets(issuesDir)
+    commitAll(projectDir, 'add tickets')
+
+    const counter = join(projectDir, '..', `${randomUUID()}.log`)
+    const saved:Record<string, string|undefined> = {}
+    const env = { ...opts.env, MOCK_BOXES_LOG: counter }
+    for (const [k, v] of Object.entries(env)) {
+        saved[k] = process.env[k]
+        process.env[k] = v
+    }
+    const originalCwd = process.cwd()
+    process.chdir(projectDir)
+    const rec = recordingDisplay()
+    try {
+        const result = await runWavesIsolated({
+            display: rec.display,
+            tickets,
+            specBody: 'test spec',
+            agentCmd: MOCK_BOXES,
+            model: null,
+            timeout: 10,
+            logsDir,
+            featureName: 'test-feature',
+            conflictStrategy: 'respawn',
+            testCmd: opts.testCmd ?? 'true',
+            retries: opts.retries ?? 0,
+        })
+        const git = (args:string) => execSync(
+            `git ${args}`, { cwd: projectDir }
+        ).toString()
+        const runs = existsSync(counter) ?
+            readFileSync(counter, 'utf8').split('\n')
+                .filter(Boolean).length :
+            0
+        rmSync(counter, { force: true })
+        return {
+            allDone: result.allDone,
+            tickets,
+            base: git('log --oneline'),
+            branches: git('branch --list'),
+            runs,
+            projectDir,
+            logged: rec.calls
+                .filter(c => c.method === 'log')
+                .map(c => String(c.args[0]))
+                .join('\n'),
+        }
+    } finally {
+        fakeGit?.restore()
+        process.chdir(originalCwd)
+        for (const [k, v] of Object.entries(saved)) {
+            if (v === undefined) delete process.env[k]
+            else process.env[k] = v
+        }
+    }
+}
+
+function boxCounts (t:Ticket):{ open:number; checked:number } {
+    const body = readFileSync(t.filepath, 'utf8')
+    return {
+        open: (body.match(/- \[ \]/g) ?? []).length,
+        checked: (body.match(/- \[x\]/g) ?? []).length,
+    }
+}
+
+test('done gate - agent that ticks nothing leaves the ticket ' +
+    'ready-for-agent, unmerged, branch kept', async t => {
+    const r = await runBoxes({
+        bodies: [boxTicketBody({ boxes: [BOX_ONE, BOX_TWO] })],
+        env: {},
+    })
+    try {
+        t.equal(r.allDone, false, 'run not all done')
+        t.equal(
+            r.tickets[0].status, 'ready-for-agent', 'status kept'
+        )
+        t.deepEqual(
+            boxCounts(r.tickets[0]),
+            { open: 2, checked: 0 },
+            'both boxes still open'
+        )
+        t.ok(
+            !r.base.includes('mock agent change'),
+            'branch not merged'
+        )
+        t.ok(r.branches.includes('01-ticket1'), 'branch kept')
+    } finally {
+        removeWorktreesAndRepo(r.projectDir)
+    }
+})
+
+test('done gate - the output names the ticket and each open box',
+    async t => {
+        const r = await runBoxes({
+            bodies: [boxTicketBody({ boxes: [BOX_ONE, BOX_TWO] })],
+            env: {},
+        })
+        try {
+            t.ok(r.logged.includes('01-ticket1.md'), 'names ticket')
+            const occurrences = (text:string) =>
+                r.logged.split(text).length - 1
+            // Once in the live log line, once in the summary
+            for (const box of [BOX_ONE, BOX_TWO]) {
+                t.ok(occurrences(box) >= 2, `lists "${box}" twice`)
+            }
+        } finally {
+            removeWorktreesAndRepo(r.projectDir)
+        }
+    })
+
+test('done gate - one reported box is checked, the other stays ' +
+    'open', async t => {
+    const r = await runBoxes({
+        bodies: [boxTicketBody({ boxes: [BOX_ONE, BOX_TWO] })],
+        env: { MOCK_BOXES_REPORT: JSON.stringify([BOX_ONE]) },
+    })
+    try {
+        t.equal(r.allDone, false, 'run not all done')
+        t.equal(
+            r.tickets[0].status, 'ready-for-agent', 'status kept'
+        )
+        t.deepEqual(
+            boxCounts(r.tickets[0]),
+            { open: 1, checked: 1 },
+            'reported box checked, other open'
+        )
+        const body = readFileSync(r.tickets[0].filepath, 'utf8')
+        t.ok(body.includes(`- [x] ${BOX_ONE}`), 'right box checked')
+    } finally {
+        removeWorktreesAndRepo(r.projectDir)
+    }
+})
+
+test('done gate - every box ticked in the file gets the ticket ' +
+    'done and merged', async t => {
+    const r = await runBoxes({
+        bodies: [boxTicketBody({ boxes: [BOX_ONE, BOX_TWO] })],
+        env: { MOCK_BOXES_TICK: 'issues/01-ticket1.md' },
+    })
+    try {
+        t.equal(r.allDone, true, 'run all done')
+        t.equal(r.tickets[0].status, 'done', 'ticket done')
+        t.deepEqual(
+            boxCounts(r.tickets[0]),
+            { open: 0, checked: 2 },
+            'boxes ticked by the agent'
+        )
+        t.ok(r.base.includes('mock agent change'), 'merged')
+    } finally {
+        removeWorktreesAndRepo(r.projectDir)
+    }
+})
+
+test('done gate - every box reported gets the ticket done and ' +
+    'redeye ticks nothing else', async t => {
+    const r = await runBoxes({
+        bodies: [boxTicketBody({ boxes: [BOX_ONE, BOX_TWO] })],
+        env: {
+            MOCK_BOXES_REPORT: JSON.stringify([BOX_ONE, BOX_TWO]),
+        },
+    })
+    try {
+        t.equal(r.allDone, true, 'run all done')
+        t.equal(r.tickets[0].status, 'done', 'ticket done')
+        t.deepEqual(
+            boxCounts(r.tickets[0]),
+            { open: 0, checked: 2 },
+            'reported boxes checked'
+        )
+    } finally {
+        removeWorktreesAndRepo(r.projectDir)
+    }
+})
+
+test('done gate - a ticket with no boxes and a passing test ' +
+    'command is done', async t => {
+    const r = await runBoxes({
+        bodies: [boxTicketBody({ boxes: [] })],
+        env: {},
+    })
+    try {
+        t.equal(r.allDone, true, 'run all done')
+        t.equal(r.tickets[0].status, 'done', 'ticket done')
+    } finally {
+        removeWorktreesAndRepo(r.projectDir)
+    }
+})
+
+test('done gate - a ticket blocked by an incomplete ticket ' +
+    'never runs in that run', async t => {
+    const r = await runBoxes({
+        bodies: [
+            boxTicketBody({ boxes: [BOX_ONE] }),
+            boxTicketBody({ boxes: [], blockers: [1] }),
+        ],
+        env: {},
+    })
+    try {
+        t.equal(r.allDone, false, 'run not all done')
+        t.equal(r.runs, 1, 'only the first ticket ran')
+        t.equal(
+            r.tickets[1].status, 'ready-for-agent', 'dependent waits'
+        )
+    } finally {
+        removeWorktreesAndRepo(r.projectDir)
+    }
+})
+
+test('done gate - an empty test command does not skip the ' +
+    'open-box check', async t => {
+    const r = await runBoxes({
+        bodies: [boxTicketBody({ boxes: [BOX_ONE] })],
+        env: {},
+        testCmd: '',
+    })
+    try {
+        t.equal(r.allDone, false, 'run not all done')
+        t.equal(
+            r.tickets[0].status, 'ready-for-agent', 'status kept'
+        )
+        t.ok(
+            !r.base.includes('mock agent change'), 'not merged'
+        )
+    } finally {
+        removeWorktreesAndRepo(r.projectDir)
+    }
+})
+
+test('done gate - an incomplete ticket is not retried', async t => {
+    const r = await runBoxes({
+        bodies: [boxTicketBody({ boxes: [BOX_ONE] })],
+        env: {},
+        retries: 2,
+    })
+    try {
+        t.equal(r.runs, 1, 'agent ran once despite --retries')
+        t.equal(r.allDone, false, 'run not all done')
+    } finally {
+        removeWorktreesAndRepo(r.projectDir)
+    }
+})
+
+test('done gate - a conflict respawn that leaves a box open is ' +
+    'incomplete', async t => {
+    const r = await runBoxes({
+        bodies: [boxTicketBody({ boxes: [BOX_ONE, BOX_TWO] })],
+        env: {
+            MOCK_BOXES_TICK: 'issues/01-ticket1.md',
+            MOCK_BOXES_RESPAWN: 'untick',
+        },
+        conflictOnce: true,
+    })
+    try {
+        t.equal(r.allDone, false, 'run not all done')
+        t.equal(
+            r.tickets[0].status, 'ready-for-agent', 'status kept'
+        )
+        t.equal(r.runs, 2, 'agent ran again to resolve the conflict')
+        t.ok(
+            !r.base.includes('mock agent change'),
+            'branch not merged'
+        )
+        t.ok(r.branches.includes('01-ticket1'), 'branch kept')
+        t.ok(r.logged.includes('incomplete'), 'reported incomplete')
+        for (const box of [BOX_ONE, BOX_TWO]) {
+            t.ok(r.logged.includes(box), `names "${box}"`)
+        }
+    } finally {
+        removeWorktreesAndRepo(r.projectDir)
+    }
+})
+
+test('done gate - a conflict respawn that keeps every box checked ' +
+    'merges and marks the ticket done', async t => {
+    const r = await runBoxes({
+        bodies: [boxTicketBody({ boxes: [BOX_ONE, BOX_TWO] })],
+        env: { MOCK_BOXES_TICK: 'issues/01-ticket1.md' },
+        conflictOnce: true,
+    })
+    try {
+        t.equal(r.allDone, true, 'run all done')
+        t.equal(r.tickets[0].status, 'done', 'ticket done')
+        t.equal(r.runs, 2, 'agent ran again to resolve the conflict')
+        t.deepEqual(
+            boxCounts(r.tickets[0]),
+            { open: 0, checked: 2 },
+            'every box checked'
+        )
+    } finally {
+        removeWorktreesAndRepo(r.projectDir)
+    }
+})

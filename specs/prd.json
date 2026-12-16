@@ -1,154 +1,152 @@
 {
   "project": "redeye",
-  "branchName": "ralph/provider-pass-through-args",
-  "description": "Pass extra arguments to the agent harness with `--` (spec: tasks/prd-provider-pass-through-args.md)",
+  "branchName": "ralph/no-false-done",
+  "description": "No false done: a ticket is done only when its test gate passed and no box is open (spec: .scratch/no-false-done/spec.md)",
   "userStories": [
     {
       "id": "US-001",
-      "title": "Role strings accept `--`",
-      "description": "As a user, I want to write extra args in a role string in .redeye.json so that each role's harness gets its own flags.",
+      "title": "markDone stops ticking boxes",
+      "description": "As the Operator, I want a checked box to be evidence and not bookkeeping, so that redeye never ticks a box the agent did not tick or report.",
       "acceptanceCriteria": [
-        "ParsedRole in src/config.ts has an optional extraArgs:string[] field",
-        "parseRoleString('pi -m sonnet -- --no-skills --foo') returns extraArgs ['--no-skills', '--foo'] and model 'sonnet'",
-        "Tokens after `--` are not parsed as redeye options: parseRoleString('pi -- -m other') returns no model and extraArgs ['-m', 'other']",
-        "A role string with no `--`, or with `--` followed by nothing, returns no extraArgs (field absent or empty)",
-        "A stray positional before `--` still throws the existing 'Extra positional argument' error",
-        "The parseRoleString yargs parser uses parserConfiguration({ 'populate--': true }) and reads the extras from parsed['--']",
-        "renderRoleString appends ' -- <args>' when extraArgs is non-empty, and parseRoleString(renderRoleString(role)) round-trips",
-        "Unit tests in test/config.test.ts cover the cases above",
+        "markDone in src/orchestrator.ts only sets the `**Status:** done` line and leaves every box in the ticket file as it is",
+        "checkAllItems is removed and nothing else in src/ references it",
+        "The existing test 'markDone checks off all remaining items' in test/orchestrator.test.ts is replaced by a test asserting markDone leaves open and checked boxes as they are",
+        "Existing tests whose ticket fixtures have no boxes keep passing unchanged",
         "npm run lint passes",
         "Typecheck passes (npm run build, which runs tsc)",
         "Tests pass"
       ],
       "priority": 1,
       "passes": true,
-      "notes": ""
+      "notes": "Ticket: .scratch/no-false-done/issues/01-done-gate-git-repo.md (markDone part). Do this first so the gate in US-002 is the only thing that decides done. Boxes in fenced code blocks are ignored by parseChecklistItems today; keep that."
     },
     {
       "id": "US-002",
-      "title": "The CLI accepts `--`",
-      "description": "As a user, I want to write `redeye pi -- --no-context-files` so that the implement role's harness gets those flags for this run.",
+      "title": "Open-box check as a shared helper",
+      "description": "As a developer, I need one function that reads a ticket file, applies the items the agent reported, and returns the boxes still open, so that both run modes share the same done gate.",
       "acceptanceCriteria": [
-        "The default command in src/index.ts collects everything after `--` into a list without yargs parsing it (parserConfiguration({ 'populate--': true }), read from argv['--'])",
-        "Tokens after `--` never trip .strict() and are never read as redeye options or as the provider/turns positionals",
-        "CliOptions in src/config.ts has an optional extraArgs:string[], and runExecute passes the collected list through it to resolveRoles (resolveRoles may ignore it until US-003)",
-        "An integration test in test/integration.test.ts shows `redeye pi --dry-run -- --no-skills` exits 0, as it does without the `--` part",
-        "init and graph are unaffected (their existing tests still pass)",
+        "A helper in src/orchestrator.ts takes the ticket file text and the agent's reported items and returns the texts of boxes still open",
+        "A box counts as checked when it is `[x]` in the file or the agent reported it through the existing `[x] <item text>` output that checkItems applies",
+        "Boxes inside fenced code blocks are ignored",
+        "A ticket with no boxes returns an empty list",
+        "The helper reuses parseChecklistItems and the same matching as checkItems, with no second parser",
+        "A unit test in test/orchestrator.test.ts covers: no boxes, all checked in file, all reported, one of two reported, a box inside a fenced block",
         "npm run lint passes",
         "Typecheck passes (npm run build, which runs tsc)",
         "Tests pass"
       ],
       "priority": 2,
       "passes": true,
-      "notes": ""
+      "notes": "Pure function; no git or process work. Used by US-003, US-005 and US-006."
     },
     {
       "id": "US-003",
-      "title": "resolveRoles merges extra args",
-      "description": "As a developer, I need one place that decides each role's extra args so that the rules cannot drift between call sites.",
+      "title": "Incomplete outcome in runWavesIsolated",
+      "description": "As the Operator, I want a ticket whose agent left a box open to stay ready-for-agent, so that done means every acceptance criterion was reported as met.",
       "acceptanceCriteria": [
-        "With a CLI provider, implement.extraArgs is the CLI's extra args only (a CLI provider replaces the implement role whole)",
-        "With no CLI provider, implement.extraArgs is the implement role string's extra args followed by the CLI's ([...role, ...cli])",
-        "review.extraArgs is always the review role string's extra args only; CLI extra args never reach the review role",
-        "implementStr (run header and review logs) includes the merged implement extra args, rendered with renderRoleString",
-        "Unit tests in test/config.test.ts cover all three merge rules and the implementStr rendering",
+        "In the attempt function after runTestGate passes, redeye reads the ticket file in the worktree and runs the open-box helper; this happens before adversarial review so an incomplete ticket spends no review",
+        "A new failure reason `incomplete` joins exit, tests, install and review in the failed outcome type and failureNote, with its own progress note",
+        "An incomplete ticket is not merged, its branch is kept, its status stays ready-for-agent, and it joins the run's failed set so dependents stay blocked",
+        "An incomplete outcome is not retried within the run, whatever --retries is",
+        "The items the agent reported are still written into the base checkout's ticket file for an incomplete ticket, as checkItems does for a failed one",
+        "The progress file records the incomplete ticket with done:false",
+        "The check runs with an empty test command too",
+        "Integration tests in test/integration.test.ts on a temp repo with a mock agent under test/: agent commits and exits 0 but ticks nothing on a two-box ticket leaves it ready-for-agent, both boxes open, branch unmerged and kept, run not all done",
+        "Integration test: agent reporting one of two boxes leaves that box checked, the other open, ticket ready-for-agent",
+        "Integration test: agent ticking every box in the file, or reporting every item, gets the ticket done and merged, with no box ticked by redeye on its own",
+        "Integration test: a ticket with no boxes and a passing test command is done",
+        "Integration test: a ticket blocked by an incomplete ticket never runs in that run",
+        "Integration test: with an empty test command a ticket with an open box is still not done",
+        "Integration test: an incomplete ticket is not retried with --retries above 0",
+        "Any new FAKE_CLAUDE_* env var is added to the key lists in the test files that clear and restore them",
+        "A new test file, if any, is added to TESTS in scripts/test.sh",
         "npm run lint passes",
         "Typecheck passes (npm run build, which runs tsc)",
-        "Tests pass"
+        "Tests pass (run npm run build first, then npm test)"
       ],
       "priority": 3,
       "passes": true,
-      "notes": ""
+      "notes": "Ticket: .scratch/no-false-done/issues/01-done-gate-git-repo.md. Prior art: integration test 'failing test command keeps the ticket ready-for-agent'. Read AGENTS.md invariants on outcomes and commitProgress before editing."
     },
     {
       "id": "US-004",
-      "title": "spawnAgent forwards extra args",
-      "description": "As a user, I want the extra args to reach the harness process so that its behavior changes.",
+      "title": "Name incomplete tickets and their open boxes in the output",
+      "description": "As the Operator, I want the run output and finish summary to name an incomplete ticket and its open boxes, so that I see what is blocked and why without opening every file.",
       "acceptanceCriteria": [
-        "spawnAgent in src/orchestrator.ts takes an optional extraArgs:string[]",
-        "Extra args are placed after every flag redeye builds (provider args, --model, --max-turns, --thinking or --effort, codex's -c) and before pi's @<prompt file>, so the prompt stays the last argument",
-        "Extra args are passed as separate argv entries, in order, with no shell, quoting or splitting applied",
-        "With extraArgs absent or empty, the argv is exactly what it is today for every provider (claude, pi, codex, hermes)",
-        "A test using FAKE_CLAUDE_ARGV_LOG asserts the extra args appear as a contiguous run in the spawned argv, after --model",
-        "A pi test (new argv-logging key on the fake pi if needed) asserts the last argv entry still starts with '@'",
-        "Any new FAKE_* env key is added to the key list of every test file that sets it (FAKE_CLAUDE_KEYS, FAKE_ENV_KEYS, ENV_KEYS)",
+        "The incomplete outcome carries the open box texts",
+        "The line logged through display.log when a ticket is declared incomplete names the ticket and lists each open box by its text",
+        "The finish summary (renderFinishSummary / explainOpen) names each incomplete ticket and lists its open boxes by text",
+        "A ticket that failed for another reason (tests, exit) lists no open boxes",
+        "A run with no incomplete ticket has no such paragraph in its summary",
+        "Tests in the existing finish summary tests (test/orchestrator.test.ts or test/display.test.ts) check the run's display output without asserting brittle exact wording; they check that the ticket and each open box text appear",
         "npm run lint passes",
         "Typecheck passes (npm run build, which runs tsc)",
         "Tests pass"
       ],
       "priority": 4,
       "passes": true,
-      "notes": ""
+      "notes": "Ticket: .scratch/no-false-done/issues/02-name-incomplete-tickets.md. Output goes through display.log or onLine, never bare console (AGENTS.md)."
     },
     {
       "id": "US-005",
-      "title": "Implement-role spawns in orchestrator pass extraArgs",
-      "description": "As a user, I want every implement-role agent that src/orchestrator.ts spawns to get the implement role's extra args.",
+      "title": "Merge-conflict respawn passes the open-box gate",
+      "description": "As the Operator, I want a respawned conflict-resolving agent's work checked for open boxes too, so that no path to markDone skips the gate.",
       "acceptanceCriteria": [
-        "Every spawnAgent call in src/orchestrator.ts that runs the implement role passes implement.extraArgs: ticket attempts and retries, merge-conflict agents, and the adversarial loop's fixer",
-        "The value comes from the roles resolved by resolveRoles, never from argv directly",
-        "With no `--` anywhere, every spawned argv is unchanged (existing tests pass)",
+        "In respawnAndRetryMerge and its call site in runWavesIsolated, the respawned agent's work is checked for open boxes after its test gate, as the first attempt's was",
+        "A conflict respawn whose agent leaves a box open leaves the ticket ready-for-agent, unmerged, branch kept, reported as incomplete, and in the failed set",
+        "A conflict respawn whose agent leaves every box checked still resolves, merges and marks the ticket done",
+        "Redeye ticks no box on its own on the respawn path",
+        "Integration tests in test/integration.test.ts cover both respawn cases, using test/mock-agent-conflict.js or a variant of it",
         "npm run lint passes",
         "Typecheck passes (npm run build, which runs tsc)",
         "Tests pass"
       ],
       "priority": 5,
       "passes": true,
-      "notes": ""
+      "notes": "Ticket: .scratch/no-false-done/issues/03-respawn-passes-gate.md. Blocked by US-003. Grep every caller of markDone to confirm each passes the gate."
     },
     {
       "id": "US-006",
-      "title": "End-of-run review pass passes extraArgs",
-      "description": "As a user, I want the end-of-run review and fix pass to get the implement role's extra args so that no implement spawn in the run misses them.",
+      "title": "Same done gate outside a git repo",
+      "description": "As the Operator running outside a git repo, I want the test command run as a gate before a ticket is marked done, so that both modes agree on what done means.",
       "acceptanceCriteria": [
-        "The review pass options in src/review.ts take an optional extraArgs:string[], and every deps.spawnAgent call in src/review.ts passes it",
-        "src/review.ts still imports no values from src/orchestrator.ts (module boundary in AGENTS.md)",
-        "The orchestrator passes implement.extraArgs into the review pass options",
-        "An integration test runs a ticket with the fake claude and `-- --some-flag`, and FAKE_CLAUDE_ARGV_LOG shows --some-flag on every spawn the run made, including the end-of-run review pass",
+        "runWaves runs the test command in the project directory after an agent exits 0 and before markDone, through the same runTestGate that runWavesIsolated uses, with the same per-ticket test log",
+        "A failing test command leaves the ticket ready-for-agent and in the failed set",
+        "After the test gate, the open-box helper runs on the ticket file; an open box is the same incomplete outcome and output as in US-003 and US-004, with the reported items still written to the ticket file",
+        "An empty test command is no gate, but the open-box check still runs",
+        "Tests in test/display.test.ts, next to the existing runWaves tests: a failing test command keeps the ticket ready-for-agent and the run not all done",
+        "Test: an open box keeps the ticket ready-for-agent with a passing test command",
+        "Test: with an empty test command an open box still keeps it ready-for-agent",
+        "Test: the test command's output is written to the per-ticket test log",
+        "Test: all boxes checked and a passing test command gives done",
         "npm run lint passes",
         "Typecheck passes (npm run build, which runs tsc)",
-        "Tests pass (npm run build before npm test)"
+        "Tests pass"
       ],
       "priority": 6,
       "passes": true,
-      "notes": ""
+      "notes": "Ticket: .scratch/no-false-done/issues/04-done-gate-no-git.md. Blocked by US-003. runWaves is the reduced path (AGENTS.md): it still has no learnings or review."
     },
     {
       "id": "US-007",
-      "title": "Review-role spawns pass review.extraArgs",
-      "description": "As a user, I want the adversarial review role's harness to get its own role string's extra args, and not the implement role's.",
+      "title": "Prompt rule, README and CHANGELOG",
+      "description": "As an agent working a ticket, I want my prompt to say that a box I leave unchecked keeps the ticket open, so that leaving a box open is the honest way to report a blocker.",
       "acceptanceCriteria": [
-        "Every spawnAgent call in src/orchestrator.ts with agentCmd: adv.review.provider passes review.extraArgs",
-        "An integration test with an adversarial .redeye.json whose review role string has `-- --review-only` shows that flag on review spawns and not on implement spawns",
-        "The same test shows CLI `--` extra args do not appear on review spawns",
-        "Any new FAKE_* env key is added to that test file's key list",
+        "testGateRule in src/rules.ts says that any checklist item left unchecked keeps the ticket open and unmerged, beside its existing line about the test command, for both the empty and non-empty test command",
+        "The integrity rule (leave an item unchecked if it cannot be completed honestly) stays",
+        "The merge prompt and the fix prompt that share the rule still build correctly; the existing prompt tests pass",
+        "A prompt test in test/orchestrator.test.ts checks the ticket prompt with and without a test command mentions that an unchecked item keeps the ticket open, without asserting exact wording",
+        "README 'How It Works' says a ticket is marked done only when its test gate passes and no box is open, and that an incomplete ticket keeps its branch for the next run",
+        "CHANGELOG notes the change of behavior: a ticket that used to go done with boxes ticked by redeye now stays ready-for-agent",
+        "Docs use `--` instead of em dashes and `->` instead of arrow characters; no tests are written for docs",
+        "AGENTS.md Last verified date and any invariant on done/markDone is updated if it became stale",
         "npm run lint passes",
         "Typecheck passes (npm run build, which runs tsc)",
-        "Tests pass (npm run build before npm test)"
+        "Tests pass"
       ],
       "priority": 7,
       "passes": true,
-      "notes": ""
-    },
-    {
-      "id": "US-008",
-      "title": "Document the `--` syntax",
-      "description": "As a user, I want the README and --help to show `--` so that I can find the feature.",
-      "acceptanceCriteria": [
-        "The default command's usage or epilog in --help shows an example with `--`",
-        "README documents the CLI form, the role-string form, the merge rules from US-003, and the argv placement from US-004",
-        "README warns that redeye does not check forwarded args, and that flags which change the harness's output format (pi's --mode, claude's --output-format) or its permission mode will break the run",
-        "README notes that pi's --no-context-files also stops pi from loading the target project's AGENTS.md",
-        "README notes that for hermes, extra args land after `chat`, so only chat options work there",
-        "The AGENTS.md invariant about provider-specific options gets one line saying extra args are decided in resolveRoles and placed by spawnAgent",
-        "Docs use `--` instead of em dashes and `->` instead of arrow characters",
-        "No tests are written for docs",
-        "npm run lint passes",
-        "Typecheck passes (npm run build, which runs tsc)"
-      ],
-      "priority": 8,
-      "passes": true,
-      "notes": ""
+      "notes": "Ticket: .scratch/no-false-done/issues/05-prompt-rule-and-docs.md. Prompt rule lines live only in src/rules.ts so the prompts cannot drift."
     }
   ]
 }

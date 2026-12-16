@@ -1,0 +1,123 @@
+[US-001] markDone stops ticking boxes
+- Removed checkAllItems; markDone now rewrites only the `**Status:**` line.
+- Replaced test 'markDone checks off all remaining items' with one asserting
+  open and checked boxes stay as they are. Also flipped the assertion in
+  'markDone keeps on-disk edits missing from ticket.body': a new open item
+  from disk now stays open.
+- Gotcha: until US-003 lands, a ticket can go done with open boxes, since
+  nothing gates on them yet. Expected for the interim.
+- Gotcha: run one test file with esbuild (see AGENTS.md) and
+  GIT_CONFIG_GLOBAL set to a file with user.useConfigOnly = true.
+- docs/INDEX.md does not exist; used AGENTS.md and the code instead.
+
+[US-002] Open-box check as a shared helper
+- Added `findOpenBoxes(body, completedItems)` in src/orchestrator.ts: pure,
+  returns the texts of boxes not `[x]` in the file and not reported. It
+  reuses parseChecklistItems and checkItems' normalizeItemText /
+  stripCheckboxPrefix matching; no second parser.
+- ParsedItem gained `checked` and `label` (whitespace-collapsed, original
+  case) so open boxes can be named in output for US-004.
+- Tests: 'findOpenBoxes ...' x5 in test/orchestrator.test.ts.
+- Gotcha: the helper takes file text, not a Ticket; callers must read the
+  ticket file from the worktree themselves (US-003/005/006).
+- Gotcha: `npm run lint` output is noisy with node_modules paths; check
+  the exit code, not the tail.
+
+[US-003] Incomplete outcome in runWavesIsolated
+- runTicketAttempt: after runTestGate passes (and before adversarial
+  review) it reads the ticket from the worktree via the new
+  readWorktreeTicket and runs findOpenBoxes. Open boxes give
+  `{kind:'failed', reason:'incomplete', openBoxes}`; worktree removed,
+  branch kept, not merged. Runs with an empty test command too.
+- runTicketAttempts stops (no retry) on incomplete, whatever --retries.
+- Wave handler: incomplete joins failedKeys (dependents blocked),
+  checkItems writes reported items into the base ticket file, progress
+  records done:false with note 'incomplete: boxes open'. Status stays
+  ready-for-agent.
+- learnings.ts gained an `incomplete` outcome (advisory log entry).
+- Tests: 'done gate - ...' x8 at the end of test/integration.test.ts,
+  driven by new test/mock-agent-boxes.js (MOCK_BOXES_REPORT,
+  MOCK_BOXES_TICK, MOCK_BOXES_LOG env; not FAKE_CLAUDE_*, so no key
+  lists changed).
+- Gotchas: readWorktreeTicket falls back to the base checkout's copy
+  when the branch lacks the file (.scratch/ may be ignored). The mock
+  must be chmod +x. Only the log line for an incomplete ticket is
+  minimal (count of boxes); US-004 should name each box from
+  outcome.openBoxes, which is already carried.
+- Local single-test trick: copy integration.test.ts, import tapzero's
+  `test` directly and rename the wanted tests to `.only`.
+
+[US-004] Name incomplete tickets and their open boxes in the output
+- The log line in runTicketAttempt now lists each open box (one
+  `    - text` line each) under the ticket filename.
+- runWavesIsolated keeps `incompleteBoxes` (ticketKey -> box texts),
+  filled where an incomplete outcome is handled, and passes it as the
+  new optional last argument of renderFinishSummary, which hands it to
+  explainOpen. explainOpen prints an "incomplete" paragraph first, so
+  failed-for-other-reasons tickets never appear in it. Default is an
+  empty map, so runWaves (US-006) and renderNothingReady are unchanged.
+- Tests: two renderFinishSummary tests in test/orchestrator.test.ts and
+  'done gate - the output names ...' in test/integration.test.ts.
+  runBoxes now injects a recordingDisplay and returns `logged`.
+- Gotcha: ticketLabel gives the filename for a feature-less ticket and
+  `feature/NN` otherwise.
+
+[US-005] Merge-conflict respawn passes the open-box gate
+- respawnAndRetryMerge now returns a RespawnResult
+  (`merged` | `failed` | `incomplete` with openBoxes and the respawned
+  agent's completedItems). After the respawn's test gate it reads the
+  ticket from the worktree (readWorktreeTicket) and runs findOpenBoxes
+  before merging; open boxes give `incomplete`, no merge.
+- The runWavesIsolated call site treats `incomplete` like the first
+  attempt's: failedKeys, incompleteBoxes (summary), checkItems for the
+  reported items, progress done:false with the 'incomplete' note, then
+  commitTicketFiles so the base tree stays clean. Status stays
+  ready-for-agent, branch and worktree are kept.
+- markDone callers: runWaves (US-006, still ungated), the clean merge
+  path (gated in runTicketAttempt) and the respawn path (gated now).
+- Tests: two 'done gate - a conflict respawn ...' tests at the end of
+  test/integration.test.ts. runBoxes gained `conflictOnce` (uses
+  installMergeFailOnceGit on the ticket 1 branch). test/mock-agent-boxes.js
+  gained MOCK_BOXES_RESPAWN=untick (unticks the MOCK_BOXES_TICK file when
+  given the merge-conflict prompt); not a FAKE_CLAUDE_* var.
+- Gotcha: the respawn's worktree gets the base ticket file (with the
+  first attempt's reported items) via updateWorktreeFromBase, so those
+  items count as checked there.
+- Gotcha: wrote the tests and code in one pass, so the red run was not
+  observed separately; the incomplete test cannot pass without the gate.
+
+[US-006] Same done gate outside a git repo
+- runWaves now runs gateInPlace after an agent exits 0 (after the
+  retry loop, inside the pool callback): runTestGate in process.cwd()
+  with the per-ticket .test.log, then findOpenBoxes on
+  ticket.filepath. Result is a Gate (ok | tests | incomplete).
+- A tests or incomplete gate puts the ticket in failedKeys (red row,
+  status stays ready-for-agent, dependents blocked, no retry).
+  Incomplete also calls checkItems for the reported items and fills
+  incompleteBoxes, passed to renderFinishSummary like US-004. The log
+  line is the same as in the isolated path.
+- Empty test command: runTestGate is no gate, boxes still checked.
+- Tests: five 'runWaves: ...' tests at the end of test/display.test.ts
+  (helper runGateTicket).
+- Gotcha: existing runWaves tests passed 'npm test' as a command that
+  was never run; with a real gate it fails in a temp dir, so 14 call
+  sites in test/orchestrator.test.ts now pass 'true'. One test counted
+  every file in logsDir and now ignores *.test.log.
+- Gotcha: a timed-out agent has a non-zero exit in the in-place path,
+  so it is a failure there (unchanged), not gated.
+
+[US-007] Prompt rule, README and CHANGELOG
+- testGateRule in src/rules.ts now ends both branches (empty and
+  non-empty test command) with a sentence from openItemSentence: any
+  checklist item left unchecked keeps the <subject> open and unmerged.
+  The ticket, merge and fix prompts share it; integrityRule is as it was.
+- Test: 'renderPrompt says an unchecked item keeps the ticket open' in
+  test/orchestrator.test.ts, with and without a test command. It looks
+  for a prompt line that mentions unchecked, open and merge, not exact
+  wording.
+- Docs: README 'How It Works' (done gate, incomplete ticket keeps its
+  branch), CHANGELOG 'Unreleased' entry, AGENTS.md Last verified date
+  and one Outcomes invariant on the done gate.
+- Gotcha: wrote test and code in one pass, so the red run was not
+  observed separately. Lint and full npm test pass.
+- Gotcha: macOS sed needs `sed -i ''`.
